@@ -676,7 +676,7 @@ internal suspend fun MainActivity.performPlexSignIn(
     onStatus(getString(R.string.sett_plex_connecting_server, server.name))
     val base = withContext(Dispatchers.IO) { plex.pickConnection(server) }
     if (base == null) {
-        onStatus(getString(R.string.sett_plex_unreachable, server.name))
+        onStatus(plex.lastAuthError ?: getString(R.string.sett_plex_unreachable, server.name))
         return false
     }
 
@@ -702,7 +702,12 @@ internal suspend fun MainActivity.performPlexSignIn(
         moviesEnabled = previous?.moviesEnabled ?: true,
         seriesEnabled = previous?.seriesEnabled ?: true
     )
-    MediaServerStore.upsert(prefs, config)
+    try {
+        MediaServerStore.upsert(prefs, config)
+    } catch (_: Exception) {
+        onStatus(getString(R.string.plex_secure_storage_unavailable))
+        return false
+    }
     plexClients.remove(config.id)
     onStatus(getString(R.string.sett_plex_signed_in, server.name))
     return true
@@ -2356,7 +2361,7 @@ internal fun MainActivity.showProviderSettings() {
         // skipped after that (see duplicateProviderIds); the row says so, because an entry
         // that silently stops importing reads as broken.
         val duplicateIds = duplicateProviderIds(list)
-        val servers = mediaServers()
+        val servers = MediaServerStore.load(prefs).filter { it.isComplete || it.isPlex }
         iptvProviderListEmpty.visibility =
             if (list.isEmpty() && servers.isEmpty()) View.VISIBLE else View.GONE
         // Local files: not a provider (nothing to configure, test or remove) but the same
@@ -2504,11 +2509,15 @@ internal fun MainActivity.showProviderSettings() {
         for (server in servers) {
             val row = layoutInflater.inflate(R.layout.item_iptv_provider_row, iptvProviderListContainer, false)
             val enabledBox = row.findViewById<CheckBox>(R.id.rowEnabled)
-            enabledBox.isChecked = server.enabled
-            bindProviderStatus(row, server.id, server.enabled) { client ->
+            enabledBox.isChecked = server.enabled && server.isComplete
+            bindProviderStatus(row, server.id, server.enabled && server.isComplete) { client ->
                 ProviderStatusProbe.probeServer(server, client)
             }
             row.setOnClickListener {
+                if (server.isPlex && !server.isComplete) {
+                    openPlexEditForm(server)
+                    return@setOnClickListener
+                }
                 val checked = !enabledBox.isChecked
                 enabledBox.isChecked = checked
                 MediaServerStore.setEnabled(prefs, server.id, checked)
@@ -2599,7 +2608,8 @@ internal fun MainActivity.showProviderSettings() {
             )
             row.findViewById<TextView>(R.id.rowName).text = server.name
             row.findViewById<TextView>(R.id.rowDetail).text =
-                getString(R.string.sett_provider_row_detail, typeLabel, server.url ?: "")
+                if (server.isPlex && !server.isComplete) getString(R.string.sign_in_with_plex)
+                else getString(R.string.sett_provider_row_detail, typeLabel, server.url ?: "")
             row.findViewById<View>(R.id.rowEditButton).setOnClickListener {
                 when {
                     server.isShare -> openShareEditForm(server)

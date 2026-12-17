@@ -3,6 +3,10 @@ package com.lumora.data
 
 import android.content.SharedPreferences
 import android.util.Log
+import com.lumora.data.remote.plex.PlexCredentialStore
+import com.lumora.data.remote.plex.PlexSession
+import com.lumora.data.remote.plex.PlexNetworkSecurity
+import com.lumora.data.remote.plex.PlexOrigin
 import com.lumora.model.MediaServerConfig
 import org.json.JSONArray
 import org.json.JSONObject
@@ -17,36 +21,99 @@ object MediaServerStore {
     private const val KEY = "media_servers_json"
     private const val TAG = "MediaServerStore"
 
-    /** Where an unparseable blob is kept when one is found. The parse failure itself must
-     *  not stop later writes: refusing to save left the app in a dead end - the user saw the
-     *  first-run chooser, added a media-server, got no error, and watched the entry vanish on the
-     *  next read, on every launch, with only a logcat line to say why. Copying the blob aside
-     *  once preserves whatever could be salvaged from it and lets the app be used again. */
     private const val CORRUPT_KEY = "media_servers_json_corrupt"
+    private const val SEALED_CORRUPT_KEY = "media_servers_json_corrupt_encrypted"
 
+    // Commit migration and deletion together. Never copy a raw credential-bearing blob
+    // into another preference. If the Keystore is unavailable, leave the original intact
+    // for retry and do not use its plaintext credentials.
+    @Synchronized
     fun load(prefs: SharedPreferences): List<MediaServerConfig> {
-        val raw = prefs.getString(KEY, null) ?: return migrateLegacy(prefs)
-        return try {
-            val arr = JSONArray(raw)
-            // Skip one malformed element rather than discarding the whole list - see the same
-            // fix in IptvProviderStore.load().
-            (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let(::fromJson) }
-        } catch (e: Exception) {
-            // Preserved under CORRUPT_KEY, not overwritten in place - and only the first
-            // time, so a later good save followed by a second failure can't bury the
-            // original. Writing is allowed to continue from here.
-            if (prefs.getString(CORRUPT_KEY, null) == null) {
-                prefs.edit().putString(CORRUPT_KEY, raw).apply()
+        val raw = prefs.getString(KEY, null) ?: return migrateLegacy(prefs).also(PlexSession::configured)
+        val arr = try {
+            JSONArray(raw)
+        } catch (_: Exception) {
+            runCatching {
+                if (!prefs.contains(SEALED_CORRUPT_KEY)) {
+                    val sealed = PlexCredentialStore.encrypt("store", "corrupt", raw)
+                    check(prefs.edit().putString(SEALED_CORRUPT_KEY, sealed).remove(KEY).commit())
+                } else {
+                    // Keep the existing salvage copy; do not silently discard this one.
+                    Log.w(TAG, "Media-server data is unreadable; previous salvage retained")
+                }
             }
-            Log.e(TAG, "Corrupt media-server JSON; kept a copy under $CORRUPT_KEY. ${e.message}")
-            emptyList()
+            Log.e(TAG, "Corrupt media-server JSON")
+            return emptyList()
         }
+        runCatching {
+            var changed = false
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                if (o.optString("type") != "plex") continue
+                val id = o.optString("id").takeIf { it.isNotBlank() } ?: "invalid-row-$i"
+                for (field in listOf("token", "accountToken")) {
+                    if (!o.has(field)) continue
+                    val value = o.optString(field).takeIf { it.isNotBlank() && it != "null" }
+                    if (value != null && PlexCredentialStore.decrypt(id, field, o.optString(field + "Encrypted")) != value) {
+                        o.put(field + "Encrypted", PlexCredentialStore.encrypt(id, field, value))
+                    }
+                    o.remove(field)
+                    changed = true
+                }
+            }
+            val edit = prefs.edit()
+            if (changed) edit.putString(KEY, arr.toString())
+            // Legacy loose keys can survive an interrupted older migration.
+            edit.remove("plex_token").remove("plex_account_token")
+            prefs.getString(CORRUPT_KEY, null)?.let { old ->
+                if (!prefs.contains(SEALED_CORRUPT_KEY)) {
+                    edit.putString(SEALED_CORRUPT_KEY, PlexCredentialStore.encrypt("store", "corrupt", old))
+                }
+                edit.remove(CORRUPT_KEY)
+            }
+            if (changed || prefs.contains("plex_token") || prefs.contains("plex_account_token") ||
+                prefs.contains(CORRUPT_KEY)) check(edit.commit())
+        }.onFailure {
+            Log.w(TAG, "Plex credential migration deferred; secure storage unavailable")
+            // The original array is authoritative if migration didn't commit.
+            return JSONArray(raw).let { original ->
+                (0 until original.length()).mapNotNull { i -> original.optJSONObject(i)?.let(::fromJson) }
+            }.also(PlexSession::configured)
+        }
+        return (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let(::fromJson) }.also(PlexSession::configured)
     }
 
+    @Synchronized
     fun save(prefs: SharedPreferences, list: List<MediaServerConfig>) {
+        val previousRaw = prefs.getString(KEY, null)
+        val old = previousRaw?.let { raw ->
+            runCatching { JSONArray(raw) }.getOrElse {
+                throw IllegalStateException("Media-server data could not be safely migrated")
+            }
+        }
         val arr = JSONArray()
-        list.forEach { arr.put(toJson(it)) }
-        prefs.edit().putString(KEY, arr.toString()).apply()
+        list.forEach { config ->
+            val previous = old?.let { rows ->
+                (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
+                    .firstOrNull { it.optString("id") == config.id && it.optString("type") == config.type &&
+                        it.optString("url") == config.url.orEmpty() }
+            }
+            arr.put(toJson(config, previous))
+        }
+        val editor = prefs.edit().putString(KEY, arr.toString())
+        if (list.any { it.isPlex } || old?.let { rows ->
+                (0 until rows.length()).any { rows.optJSONObject(it)?.optString("type") == "plex" }
+            } == true) {
+            check(editor.commit()) { "Media-server settings could not be saved" }
+        } else editor.apply()
+        val allowed = list.filter { it.isPlex && it.enabled }.flatMap { config ->
+            val token = config.token ?: return@flatMap emptyList()
+            (listOfNotNull(config.url) + config.altUrls).mapNotNull { url ->
+                PlexNetworkSecurity.secureBase(url)?.let(PlexOrigin::of)?.let { it to token }
+            }
+        }.groupBy({ it.first }, { it.second }).mapValues { it.value.toSet() }
+        PlexSession.configured(list)
+        PlexSession.retain(allowed)
     }
 
     fun get(prefs: SharedPreferences, id: String?): MediaServerConfig? =
@@ -143,7 +210,12 @@ object MediaServerStore {
         // Saved even when empty: the list pref existing is what stops this running again, and
         // load() is called often enough that re-migrating (and re-clearing the legacy keys) on
         // every call would be a pref write per call.
-        save(prefs, migrated)
+        try {
+            save(prefs, migrated)
+        } catch (_: Exception) {
+            Log.w(TAG, "Media-server migration deferred")
+            return migrated.map { if (it.isPlex) it.copy(token = null, accountToken = null) else it }
+        }
         prefs.edit()
             .remove("jellyfin_url").remove("jellyfin_user").remove("jellyfin_pass")
             .remove("jellyfin_token").remove("jellyfin_userid")
@@ -152,14 +224,14 @@ object MediaServerStore {
             .remove("plex_url").remove("plex_token").remove("plex_account_token")
             .remove("plex_server_name").remove("plex_provider_enabled")
             .remove("plex_movies_enabled").remove("plex_series_enabled")
-            .apply()
+            .commit()
         return migrated
     }
 
     private fun legacyFlag(prefs: SharedPreferences, key: String, legacyOffKey: String): Boolean =
         if (prefs.contains(key)) prefs.getBoolean(key, true) else !prefs.getBoolean(legacyOffKey, false)
 
-    private fun toJson(c: MediaServerConfig): JSONObject = JSONObject().apply {
+    private fun toJson(c: MediaServerConfig, previous: JSONObject?): JSONObject = JSONObject().apply {
         put("id", c.id)
         put("type", c.type)
         put("name", c.name)
@@ -167,13 +239,27 @@ object MediaServerStore {
         put("liveEnabled", c.liveEnabled)
         put("moviesEnabled", c.moviesEnabled)
         put("seriesEnabled", c.seriesEnabled)
-        c.url?.let { put("url", it) }
-        if (c.altUrls.isNotEmpty()) put("altUrls", JSONArray().apply { c.altUrls.forEach { put(it) } })
+        c.url?.let { url ->
+            if (!c.isPlex || !PlexNetworkSecurity.hasToken(url)) put("url", url)
+        }
+        val alternates = if (c.isPlex) c.altUrls.filter { PlexNetworkSecurity.secureBase(it) != null } else c.altUrls
+        if (alternates.isNotEmpty()) put("altUrls", JSONArray().apply { alternates.forEach { put(it) } })
         c.username?.let { put("username", it) }
         c.password?.let { put("password", it) }
-        c.token?.let { put("token", it) }
         c.userId?.let { put("userId", it) }
-        c.accountToken?.let { put("accountToken", it) }
+        for ((field, value) in listOf("token" to c.token, "accountToken" to c.accountToken)) {
+            if (c.isPlex) {
+                val encrypted = field + "Encrypted"
+                if (value != null) {
+                    val old = previous?.optString(encrypted)?.takeIf { it.isNotBlank() }
+                    put(encrypted, if (old != null && PlexCredentialStore.decrypt(c.id, field, old) == value) old
+                        else PlexCredentialStore.encrypt(c.id, field, value))
+                }
+                else if (previous?.has(encrypted) == true) put(encrypted, previous.getString(encrypted))
+                // A failed migration must not let an unrelated settings write erase credentials.
+                else check(previous?.has(field) != true) { "Plex credential migration required" }
+            } else value?.let { put(field, it) }
+        }
     }
 
     private fun fromJson(o: JSONObject): MediaServerConfig? {
@@ -181,6 +267,11 @@ object MediaServerStore {
         // minting a fresh id here would hand out a different one on every load without ever
         // persisting it - orphaning anything keyed by a previous minted id. Drop the entry.
         val id = o.optString("id").takeIf { it.isNotBlank() } ?: return null
+        val isPlex = o.optString("type") == "plex"
+        fun credential(field: String): String? = if (isPlex) {
+            o.optString(field + "Encrypted").takeIf { it.isNotBlank() }
+                ?.let { PlexCredentialStore.decrypt(id, field, it) }
+        } else o.optString(field).takeIf { it.isNotBlank() }
         return MediaServerConfig(
             id = id,
             type = o.optString("type", "jellyfin"),
@@ -192,9 +283,9 @@ object MediaServerStore {
             }.orEmpty(),
             username = o.optString("username").takeIf { it.isNotBlank() },
             password = o.optString("password").takeIf { it.isNotBlank() },
-            token = o.optString("token").takeIf { it.isNotBlank() },
+            token = credential("token"),
             userId = o.optString("userId").takeIf { it.isNotBlank() },
-            accountToken = o.optString("accountToken").takeIf { it.isNotBlank() },
+            accountToken = credential("accountToken"),
             liveEnabled = o.optBoolean("liveEnabled", true),
             moviesEnabled = o.optBoolean("moviesEnabled", true),
             seriesEnabled = o.optBoolean("seriesEnabled", true)

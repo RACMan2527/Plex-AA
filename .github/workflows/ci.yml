@@ -57,5 +57,7 @@ jobs:
         with:
           java-version: '17'
           distribution: 'temurin'
+      # The aggregate test task compiles several Android variants. Serialise compilation
+      # and give the Kotlin daemon headroom on the hosted runner without narrowing coverage.
       - name: Run tests
-        run: ./gradlew test --no-daemon
+        run: ./gradlew test --no-daemon --no-parallel --max-workers=1 -Pkotlin.daemon.jvmargs=-Xmx6g

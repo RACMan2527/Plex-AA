@@ -58,6 +58,10 @@ internal fun MainActivity.openInExternalPlayer(
         Toast.makeText(this, getString(R.string.play_nothing_playing), Toast.LENGTH_SHORT).show()
         return
     }
+    if (nowPlayingChannel?.isPlex == true || com.lumora.data.remote.plex.PlexNetworkSecurity.hasToken(stream.url)) {
+        Toast.makeText(this, getString(R.string.plex_secure_handoff_unsupported), Toast.LENGTH_LONG).show()
+        return
+    }
     val title = nowPlayingChannel?.name
     val position = playerManager.currentPosition.takeIf { it > 0 } ?: 0L
 
@@ -139,6 +143,8 @@ internal fun MainActivity.chooseDefaultExternalPlayer() {
  * player" without a reason reads as the app being flaky.
  */
 internal fun MainActivity.suggestExternalPlayer(reason: String) {
+    if (nowPlayingChannel?.isPlex == true ||
+        com.lumora.data.remote.plex.PlexNetworkSecurity.hasToken(playerManager.lastResolvedStream?.url)) return
     if (!isPlayerVisible) return
     // While Find & Play is still trying candidates, "couldn't play this" is not a verdict yet -
     // the very next source may work. The offer is re-evaluated once one of them renders.

@@ -70,6 +70,10 @@ private fun MainActivity.seriesItemForEpisode(channel: Channel): Channel {
 
 internal fun MainActivity.downloadItem(channel: Channel) {
     if (channel.id.isBlank()) return
+    if (channel.isPlex || com.lumora.data.remote.plex.PlexNetworkSecurity.hasToken(channel.url)) {
+        Toast.makeText(this, getString(R.string.plex_secure_handoff_unsupported), Toast.LENGTH_LONG).show()
+        return
+    }
     // ClearKey DRM downloads need the same DrmSessionManager - blocked for now.
     if (channel.hasClearKey) {
         Toast.makeText(this, getString(R.string.list_download_drm_unsupported), Toast.LENGTH_LONG).show()

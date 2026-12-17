@@ -7,6 +7,7 @@ import androidx.car.app.connection.CarConnection
 import com.lumora.data.local.LumoraDatabase
 import com.lumora.data.remote.jellyfin.JellyfinAuthInterceptor
 import com.lumora.data.remote.plex.PlexAuthInterceptor
+import com.lumora.data.remote.plex.PlexNetworkGuard
 import com.lumora.data.remote.RequestPacingInterceptor
 import okhttp3.Cache
 import okhttp3.Dispatcher
@@ -104,6 +105,7 @@ class BaseApplication : Application() {
             .addInterceptor(RequestPacingInterceptor())
             .addInterceptor(JellyfinAuthInterceptor())
             .addInterceptor(PlexAuthInterceptor())
+            .addNetworkInterceptor(PlexNetworkGuard())
             .cache(Cache(File(cacheDir, "okhttp_cache"), 50L * 1024 * 1024))  // 50MB disk cache
             .build()
 

@@ -291,6 +291,8 @@
     <string name="server_url">Server URL</string>
     <string name="sign_in_with_quick_connect">Sign in with Quick Connect</string>
     <string name="sign_in_with_plex">Sign in with Plex</string>
+    <string name="plex_secure_storage_unavailable">Secure Plex credential storage is unavailable. Please try signing in again.</string>
+    <string name="plex_secure_handoff_unsupported">Plex media must use the secure built-in player. This handoff is unavailable.</string>
     <string name="plex_signin_blurb">Sign in to your Plex account to browse your server\'s films and shows. Go to plex.tv/link on your phone and enter the code, or scan the QR.</string>
     <string name="username_if_quick_connect_off">Username (if Quick Connect is off)</string>
     <string name="playback_settings">Playback settings</string>

@@ -120,7 +120,7 @@ object SessionLog {
                 val port = if (uri.port > 0) ":${uri.port}" else ""
                 "${uri.scheme}://$host$port"
             }.getOrDefault("[url]")
-        }
+        }.replace(Regex("(?i)(X-Plex-Token[\\s:=]+)[^\\s&,;]+"), "$1[redacted]")
 
     private fun timestamp(): String =
         SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date())

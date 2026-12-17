@@ -991,8 +991,10 @@ class BackupManager(private val context: Context) {
 
     private fun MediaServerConfig.toBackup() = MediaServerBackup(
         id = id, type = type, name = name, enabled = enabled,
-        url = url, altUrls = altUrls, username = username, password = password,
-        token = token, userId = userId, accountToken = accountToken,
+        url = if (isPlex) com.lumora.data.remote.plex.PlexNetworkSecurity.secureBase(url)?.toString() else url,
+        altUrls = if (isPlex) altUrls.filter { com.lumora.data.remote.plex.PlexNetworkSecurity.secureBase(it) != null } else altUrls,
+        username = username.takeUnless { isPlex }, password = password.takeUnless { isPlex },
+        token = token.takeUnless { isPlex }, userId = userId, accountToken = accountToken.takeUnless { isPlex },
         liveEnabled = liveEnabled, moviesEnabled = moviesEnabled,
         seriesEnabled = seriesEnabled
     )

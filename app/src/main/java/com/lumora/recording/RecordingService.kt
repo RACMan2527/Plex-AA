@@ -194,6 +194,10 @@ class RecordingService : Service() {
             fail(db, recording, getString(R.string.rec_error_channel_missing))
             return
         }
+        if (channel.isPlex || com.lumora.data.remote.plex.PlexNetworkSecurity.hasToken(streamUrl)) {
+            fail(db, recording, getString(R.string.plex_secure_handoff_unsupported))
+            return
+        }
         if (streamUrl == null) {
             fail(db, recording, getString(R.string.rec_error_no_stream))
             return
@@ -434,9 +438,6 @@ class RecordingService : Service() {
                     }
                 }
                 .orEmpty()
-        }
-        if (channel.isPlex && !server.token.isNullOrBlank()) {
-            return mapOf("X-Plex-Token" to server.token)
         }
         return emptyMap()
     }

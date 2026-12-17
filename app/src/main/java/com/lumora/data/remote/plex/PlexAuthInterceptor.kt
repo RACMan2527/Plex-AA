@@ -4,26 +4,19 @@ package com.lumora.data.remote.plex
 import okhttp3.Interceptor
 import okhttp3.Response
 
-/** Attaches the Plex session token to any request hitting the currently-connected Plex
- *  server's host - added to the app's shared OkHttpClient so generic image loading
- *  (PosterLoader etc, which have no idea a given URL is Plex-specific) gets authenticated
- *  automatically instead of silently 401ing.
- *
- *  Only the header form is added here. Playback and subtitle URLs still carry
- *  `X-Plex-Token` in the query string, because Media3 fetches those through its own
- *  DefaultHttpDataSource and never sees this client at all. */
+/** Adds credentials only to the exact authenticated Plex artwork origin. Explicit Plex
+ *  requests are HTTPS-only and carry an origin tag checked on every network redirect. */
 class PlexAuthInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
-        val request = chain.request()
-        val host = PlexSession.serverHost
-        val token = PlexSession.accessToken
-        if (host == null || token == null ||
-            (request.url.host != host && !request.url.host.endsWith(".$host")) ||
-            !request.header("X-Plex-Token").isNullOrBlank() ||
-            !request.url.queryParameter("X-Plex-Token").isNullOrBlank()
-        ) {
-            return chain.proceed(request)
+        var request = chain.request()
+        val path = request.url.encodedPath
+        val artwork = (path.startsWith("/library/") || path.startsWith("/photo/")) &&
+            PlexSession.isKnownEndpoint(request.url)
+        val token = if (artwork) PlexSession.token(PlexOrigin.of(request.url)) else null
+        if (token != null && !PlexNetworkSecurity.isPlex(request)) {
+            request = request.newBuilder().header(PlexNetworkSecurity.TOKEN, token).build()
         }
-        return chain.proceed(request.newBuilder().header("X-Plex-Token", token).build())
+        if (artwork || PlexNetworkSecurity.isPlex(request)) request = PlexNetworkSecurity.scoped(request)
+        return chain.proceed(request)
     }
 }

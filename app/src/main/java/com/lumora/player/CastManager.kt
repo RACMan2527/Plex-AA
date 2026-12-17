@@ -87,6 +87,7 @@ class CastManager(private val context: Context) {
      * Cast a channel to the connected device.
      */
     fun castChannel(channel: Channel, title: String? = null): Boolean {
+        if (channel.isPlex || com.lumora.data.remote.plex.PlexNetworkSecurity.hasToken(channel.url)) return false
         val session = castSession ?: return false
         val remoteMediaClient = session.remoteMediaClient ?: return false
         val url = channel.url.ifBlank { return false }

@@ -74,14 +74,14 @@ private const val PROBE_TIMEOUT_SECONDS = 6L
  */
 class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: String) {
 
-    /** Shares the base client's connection pool, dispatcher and cache - newBuilder() only
+    /** Shares the base client's connection pool and dispatcher (no disk cache) - newBuilder() only
      *  layers the call timeout on top, so this costs nothing beyond the wrapper. */
-    private val client: OkHttpClient = baseClient.newBuilder()
+    private val client: OkHttpClient = PlexNetworkSecurity.client(baseClient)
         .callTimeout(CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .build()
 
     /** Separate client for connection probing - see [PROBE_TIMEOUT_SECONDS]. */
-    private val probeClient: OkHttpClient = baseClient.newBuilder()
+    private val probeClient: OkHttpClient = PlexNetworkSecurity.client(baseClient)
         .callTimeout(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .connectTimeout(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .build()
@@ -290,14 +290,14 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
                 // The client identifier is logged because it is what scopes the PIN: polling
                 // with a different one 404s exactly like an expired code, and that is not
                 // distinguishable from the response alone.
-                Log.i(TAG, "pin minted: id=$id code=$code (client id $clientIdentifier)")
+                Log.i(TAG, "Plex PIN created")
                 PinLogin(id, code, authUrl(code))
             }
         } catch (e: Exception) {
             // Bare OkHttp messages ("Unable to resolve host", a TLS failure) are exactly what
             // distinguishes "no internet on this TV" from "Plex rejected us", and there is
             // nowhere else a user could see them.
-            lastAuthError = e.message ?: "Couldn't reach plex.tv"
+            lastAuthError = "Couldn't reach plex.tv securely"
             null
         }
     }
@@ -347,11 +347,11 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
             // every pass - an unclosed body per pass leaks a connection out of the pool.
             client.newCall(request).execute().use { response ->
                 if (response.code == 404 || response.code == 410) {
-                    Log.w(TAG, "pin poll: HTTP ${response.code} for pin $id (client id $clientIdentifier)")
+                    Log.w(TAG, "Plex PIN poll: HTTP ${response.code}")
                     return PinPoll.Gone("This sign-in code is no longer valid")
                 }
                 if (!response.isSuccessful) {
-                    Log.w(TAG, "pin poll: HTTP ${response.code} for pin $id")
+                    Log.w(TAG, "Plex PIN poll: HTTP ${response.code}")
                     return PinPoll.Failed("plex.tv returned HTTP ${response.code}")
                 }
                 val body = response.body?.string() ?: return PinPoll.Failed("Empty response from plex.tv")
@@ -369,7 +369,7 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
                     ?.let { PinPoll.Claimed(it) } ?: PinPoll.Pending
             }
         } catch (e: Exception) {
-            Log.w(TAG, "pin poll failed: ${e.message}")
+            Log.w(TAG, "Plex PIN poll failed")
             PinPoll.Failed(e.message ?: "Couldn't reach plex.tv")
         }
     }
@@ -396,7 +396,7 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
                 servers
             }
         } catch (e: Exception) {
-            lastAuthError = e.message ?: "Couldn't reach plex.tv"
+            lastAuthError = "Couldn't reach plex.tv securely"
             emptyList()
         }
     }
@@ -462,7 +462,7 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
      */
     /**
      * Every endpoint [server] published, in the order they should be tried: LAN, then WAN,
-     * then the relay, HTTPS before HTTP inside each.
+     * then the relay, HTTPS only.
      *
      * Kept for the config to store beside the one that answered at sign-in. Which address
      * works is a property of where the device is at the time, not of the sign-in, so a device
@@ -474,7 +474,7 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
     suspend fun pickConnection(server: PlexServerInfo): String? {
         val tiers = candidateTiers(server)
         if (tiers.all { it.isEmpty() }) {
-            lastAuthError = "${server.name} published no reachable addresses"
+            lastAuthError = "${server.name} published no secure HTTPS addresses"
             return null
         }
         for (tier in tiers) {
@@ -483,14 +483,14 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
             val winner = probeTier(tier, server.accessToken)
             if (winner != null) return winner
         }
-        lastAuthError = "None of ${server.name}'s ${tiers.sumOf { it.size }} addresses answered"
+        lastAuthError = "None of ${server.name}'s ${tiers.sumOf { it.size }} secure HTTPS addresses answered"
         return null
     }
 
     /**
      * [server]'s candidate base URLs, grouped into the tiers that must be tried in order:
      * the remote (WAN) address, then LAN, then Plex's relay (bandwidth-capped, so a last
-     * resort). HTTPS comes before HTTP inside a tier.
+     * resort). Only HTTPS is permitted.
      *
      * **Remote before LAN, deliberately.** A `local` address is only local from the network
      * the server sits on, and the address chosen at sign-in is the one persisted in the
@@ -506,26 +506,14 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
      * been given up on. Tiers stay sequential so a working remote address is still preferred
      * over a LAN one that would answer faster.
      *
-     * An HTTP fallback is added for HTTPS candidates whose host is a `*.plex.direct` name or a
-     * bare IP: those resolve through plex.tv's DNS and present a Plex-issued certificate, and
-     * where either is broken on the network (filtered DNS, a middlebox) the same host:port
-     * still serves plain HTTP.
+     * Cleartext candidates are deliberately excluded, even for local connections.
      */
     private fun candidateTiers(server: PlexServerInfo): List<List<String>> {
         val seen = HashSet<String>()
         fun tier(matching: (PlexConnection) -> Boolean): List<String> =
             server.connections.filter(matching)
-                .sortedBy { if (it.https) 0 else 1 }
-                .flatMap { connection ->
-                    val urls = mutableListOf(connection.uri)
-                    if (connection.https && connection.port > 0 &&
-                        (isPlexDirectUri(connection.uri) || isIpLiteral(connection.address))
-                    ) {
-                        urls += "http://${hostForUrl(connection.address)}:${connection.port}"
-                    }
-                    urls
-                }
-                .filter { it.isNotBlank() && seen.add(it) }
+                .mapNotNull { PlexNetworkSecurity.secureBase(it.uri)?.toString()?.trimEnd('/') }
+                .filter { seen.add(it) }
 
         return listOf(
             tier { !it.local && !it.relay },
@@ -576,7 +564,7 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
      *  executed so cancelling the coroutine cancels the in-flight call - a blocking
      *  `execute()` would keep a losing probe's socket open for its full timeout. */
     private suspend fun probe(base: String, token: String): Boolean {
-        val url = base.toHttpUrlOrNull()?.newBuilder()?.addPathSegment("identity")?.build()
+        val url = PlexNetworkSecurity.secureBase(base)?.newBuilder()?.addPathSegment("identity")?.build()
             ?: return false
         val call = probeClient.newCall(Request.Builder().url(url).plexHeaders(token).build())
         return kotlinx.coroutines.suspendCancellableCoroutine { cont ->
@@ -597,7 +585,7 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
     /** Binds this client to a server. No network call - just state, so every fetch below
      *  works. [serverName] verification is left to [friendlyName]. */
     fun restoreSession(serverUrl: String, token: String) {
-        val base = serverUrl.trimEnd('/')
+        val base = requireNotNull(PlexNetworkSecurity.secureBase(serverUrl)) { "Plex requires HTTPS" }.toString().trimEnd('/')
         // @Synchronized rather than the coroutine Mutex: this is called from the connect path
         // on Main, and parking a UI thread on a suspending primitive to write three fields is
         // not worth the suspend colour it would force on every caller.
@@ -605,7 +593,6 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
             this.accessToken = token
             this.serverBase = base
         }
-        PlexSession.update(base, token)
     }
 
     /** Confirms the session works and returns the server's own name, or null if it doesn't. */
@@ -620,9 +607,10 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
             mutex.withLock { restoreSession(serverUrl, token) }
             val name = friendlyName()
                 ?: return Result.failure(Exception("Server didn't respond"))
+            PlexSession.update(serverUrl, token)
             Result.success(name)
         } catch (e: Exception) {
-            Result.failure(Exception(e.message ?: e.toString(), e))
+            Result.failure(Exception("Plex secure connection failed"))
         }
     }
 
@@ -743,7 +731,7 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
             Chapter(
                 name = chapter.optString("tag", "").takeIf { it.isNotBlank() } ?: "Chapter ${i + 1}",
                 positionMs = start,
-                imageUrl = chapter.optString("thumb", "").takeIf { it.isNotBlank() }?.let { "$base$it" }
+                imageUrl = chapter.optString("thumb", "").takeIf { it.isNotBlank() }?.let { PlexNetworkSecurity.unsignedUrl(base, it)?.toString() }
             )
         }
     }
@@ -815,10 +803,11 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
         return PlexItem(
             id = id,
             name = name,
-            partPath = part?.optString("key", "").orEmpty(),
+            partPath = part?.optString("key", "")?.let { PlexNetworkSecurity.unsignedUrl(base, it) }
+                ?.let { it.encodedPath + (it.encodedQuery?.let { query -> "?$query" } ?: "") }.orEmpty(),
             mediaType = mediaType,
-            imageUrl = json.optString("thumb", "").takeIf { it.isNotBlank() }?.let { "$base$it" },
-            backdropUrl = json.optString("art", "").takeIf { it.isNotBlank() }?.let { "$base$it" },
+            imageUrl = json.optString("thumb", "").takeIf { it.isNotBlank() }?.let { PlexNetworkSecurity.unsignedUrl(base, it)?.toString() },
+            backdropUrl = json.optString("art", "").takeIf { it.isNotBlank() }?.let { PlexNetworkSecurity.unsignedUrl(base, it)?.toString() },
             overview = json.optString("summary", "").takeIf { it.isNotBlank() },
             year = json.optInt("year", 0).takeIf { it > 0 },
             genres = json.optJSONArray("Genre")?.let { array ->
@@ -836,7 +825,7 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
             seriesId = json.optString("grandparentRatingKey", "").takeIf { it.isNotBlank() },
             seriesName = json.optString("grandparentTitle", "").takeIf { it.isNotBlank() },
             seriesImageUrl = if (mediaType == "Episode") {
-                json.optString("grandparentThumb", "").takeIf { it.isNotBlank() }?.let { "$base$it" }
+                json.optString("grandparentThumb", "").takeIf { it.isNotBlank() }?.let { PlexNetworkSecurity.unsignedUrl(base, it)?.toString() }
             } else null
         )
     }
@@ -847,7 +836,10 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
     private fun getJson(url: String): JSONObject? {
         val token = accessToken ?: return null
         return runCatching {
-            val request = Request.Builder().url(url).plexHeaders(token).build()
+            val target = url.toHttpUrlOrNull() ?: return null
+            val origin = PlexNetworkSecurity.secureBase(serverBase)?.let(PlexOrigin::of) ?: return null
+            if (PlexOrigin.of(target) != origin) return null
+            val request = Request.Builder().url(target).plexHeaders(token).build()
             // use{}: an early return on a non-2xx used to leave the body unread and unclosed -
             // a leaked connection never returned to the pool. A run of those starves every
             // other caller into fresh TCP+TLS handshakes.
@@ -863,6 +855,8 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
     private fun fireAndForget(url: HttpUrl, sessionId: String? = null): Boolean {
         val token = accessToken ?: return false
         return runCatching {
+            val origin = PlexNetworkSecurity.secureBase(serverBase)?.let(PlexOrigin::of) ?: return false
+            if (PlexOrigin.of(url) != origin) return false
             val request = Request.Builder().url(url).plexHeaders(token)
                 .apply { sessionId?.let { header("X-Plex-Session-Identifier", it) } }
                 .build()
@@ -944,7 +938,7 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
         // there is nothing to direct-play and the transcode is the only answer.
         if (directPlay && partKey != null) {
             return ResolvedStream(
-                url = directPlayUrl(partKey),
+                url = directPlayUrl(partKey) ?: return null,
                 playSessionId = sessionId,
                 transcodeSessionId = null,
                 playMethod = "DirectPlay",
@@ -967,19 +961,15 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
             audioStreamId = wantedAudioId ?: audioStreams.firstOrNull { it.isDefault }?.id,
             // Plex writes segment paths into the playlist with no token on them, so without
             // this the first segment 401s and playback dies a second or two in.
-            tokenQuery = "X-Plex-Token=$token"
+            tokenQuery = startUrl.toHttpUrlOrNull()?.encodedQuery?.split('&')?.firstOrNull { it.startsWith("X-Plex-Token=") }
         )
     }
 
-    /** The token-carrying direct-play URL for a part path. Playback and subtitles go through
-     *  Media3's own HTTP stack, which never sees [PlexAuthInterceptor], so the token has to
-     *  ride in the query string. */
-    fun directPlayUrl(partPath: String): String {
-        val base = serverBase ?: return partPath
-        val token = accessToken.orEmpty()
-        val absolute = if (partPath.startsWith("http")) partPath else "$base$partPath"
-        val separator = if (absolute.contains('?')) "&" else "?"
-        return "$absolute${separator}X-Plex-Token=$token"
+    /** The token-carrying direct-play URL for a part path. Playback uses the shared guarded OkHttp stack. The query token supports Plex's media endpoints. */
+    fun directPlayUrl(partPath: String): String? {
+        val base = serverBase ?: return null
+        val token = accessToken ?: return null
+        return PlexNetworkSecurity.authenticatedUrl(base, partPath, token)
     }
 
     /**
@@ -1111,12 +1101,12 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
             val key = stream.optString("key", "").takeIf { it.isNotBlank() }
             val url = when {
                 // An external sidecar has its own key and is served as-is.
-                key != null -> "$base$key${if (key.contains('?')) "&" else "?"}X-Plex-Token=$token"
+                key != null -> PlexNetworkSecurity.authenticatedUrl(base, key, token)
                 // An embedded text track has no key, but the server will serve it on
                 // request. Image-based ones (PGS/VOBSUB) have no Media3 renderer and get no
                 // URL - a sideloaded track that renders nothing is worse than no track.
                 includeEmbedded && isTextSubtitle(codec) ->
-                    "$base/library/streams/$id?X-Plex-Token=$token"
+                    PlexNetworkSecurity.authenticatedUrl(base, "/library/streams/$id", token)
                 else -> null
             }
             SubtitleStream(

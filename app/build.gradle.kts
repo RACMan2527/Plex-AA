@@ -340,6 +340,7 @@ dependencies {
     // Tests
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
     // Real org.json on the unit-test classpath. The mockable android.jar's org.json is a stub
     // that throws "not mocked" the moment a test touches it, which would make every provider
     // parser untestable - and those parsers read three different response shapes from two

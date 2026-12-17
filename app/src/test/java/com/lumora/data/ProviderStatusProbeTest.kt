@@ -8,6 +8,8 @@ import okhttp3.Cache
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -25,6 +27,16 @@ import java.util.concurrent.TimeUnit
  * media servers, a TCP accept for SMB, and no network at all for a local playlist.
  */
 class ProviderStatusProbeTest {
+
+    // Use a real TLS handshake and trust only the generated test certificate.
+    private fun startTlsServer(web: MockWebServer): OkHttpClient {
+        val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
+        val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+        val clientCertificates = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
+        web.useHttps(serverCertificates.sslSocketFactory(), false)
+        web.start()
+        return OkHttpClient.Builder().sslSocketFactory(clientCertificates.sslSocketFactory(), clientCertificates.trustManager).build()
+    }
 
     private fun iptv(
         type: String = "m3u",
@@ -171,16 +183,27 @@ class ProviderStatusProbeTest {
     fun `plex is checked on its identity endpoint`() = runBlocking {
         val web = MockWebServer()
         web.enqueue(MockResponse().setBody("<MediaContainer/>"))
-        web.start()
+        val client = startTlsServer(web)
         try {
             assertTrue(
                 ProviderStatusProbe.probeServer(
-                    server(type = "plex", url = web.url("/").toString()), OkHttpClient()
+                    server(type = "plex", url = web.url("/").toString()), client
                 )
             )
             assertEquals("/identity", web.takeRequest().path)
         } finally {
             web.shutdown()
+        }
+    }
+
+    @Test
+    fun `cleartext plex identity is rejected without a network request`() = runBlocking {
+        MockWebServer().use { web ->
+            web.start()
+            assertFalse(ProviderStatusProbe.probeServer(
+                server(type = "plex", url = web.url("/").toString()), OkHttpClient()
+            ))
+            assertEquals(0, web.requestCount)
         }
     }
 
@@ -209,17 +232,17 @@ class ProviderStatusProbeTest {
         val web = MockWebServer()
         web.enqueue(MockResponse().setBody("#EXTM3U\n").setHeader("Cache-Control", "max-age=3600"))
         web.enqueue(MockResponse().setBody("<MediaContainer/>").setHeader("Cache-Control", "max-age=3600"))
-        web.start()
+        val client = startTlsServer(web)
         try {
             assertTrue(
                 ProviderStatusProbe.probeIptv(
-                    iptv(url = web.url("/list.m3u").toString()), OkHttpClient()
+                    iptv(url = web.url("/list.m3u").toString()), client
                 )
             )
             assertEquals("no-store", web.takeRequest().getHeader("Cache-Control"))
             assertTrue(
                 ProviderStatusProbe.probeServer(
-                    server(type = "plex", url = web.url("/").toString()), OkHttpClient()
+                    server(type = "plex", url = web.url("/").toString()), client
                 )
             )
             assertEquals("no-store", web.takeRequest().getHeader("Cache-Control"))
@@ -254,16 +277,16 @@ class ProviderStatusProbeTest {
         val web = MockWebServer()
         web.enqueue(MockResponse().setBody("<html><body>Sign in to Wi-Fi</body></html>"))
         web.enqueue(MockResponse().setBody("<html><body>This domain is for sale</body></html>"))
-        web.start()
+        val client = startTlsServer(web)
         try {
             assertFalse(
                 ProviderStatusProbe.probeServer(
-                    server(type = "jellyfin", url = web.url("/").toString()), OkHttpClient()
+                    server(type = "jellyfin", url = web.url("/").toString()), client
                 )
             )
             assertFalse(
                 ProviderStatusProbe.probeServer(
-                    server(type = "plex", url = web.url("/").toString()), OkHttpClient()
+                    server(type = "plex", url = web.url("/").toString()), client
                 )
             )
         } finally {

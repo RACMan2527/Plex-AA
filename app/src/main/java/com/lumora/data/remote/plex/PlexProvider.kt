@@ -2,6 +2,7 @@
 package com.lumora.data.remote.plex
 
 import android.util.Log
+import com.lumora.data.remote.RateLimitedException
 import com.lumora.model.Channel
 import com.lumora.model.MediaType
 import com.lumora.model.Provider
@@ -14,9 +15,15 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONException
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -377,28 +384,60 @@ class PlexProvider(baseClient: OkHttpClient, private val clientIdentifier: Strin
     /** Every Plex server this account can reach, owned and shared alike. */
     suspend fun fetchServers(accountToken: String): List<PlexServerInfo> {
         lastAuthError = null
-        return try {
-            val request = Request.Builder()
-                .url("$PLEX_CLIENTS_BASE/resources?includeHttps=1&includeRelay=1&includeIPv6=1")
-                .plexHeaders(accountToken)
-                .build()
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    lastAuthError = "Couldn't list your servers (HTTP ${response.code})"
-                    return emptyList()
+        // Login has just proven plex.tv reachable. Try that same account origin first;
+        // if it cannot serve resources, try Plex's separately trusted CDN origin directly.
+        // Never follow a redirect or forward the token to a response-selected destination.
+        val discoveryClient = client.newBuilder().followRedirects(false).build()
+        val errors = mutableListOf<String>()
+        for (base in listOf(PLEX_TV_BASE, PLEX_CLIENTS_BASE)) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val host = if (base == PLEX_TV_BASE) "plex.tv" else "clients.plex.tv"
+            try {
+                val request = Request.Builder()
+                    .url("$base/resources?includeHttps=1&includeRelay=1&includeIPv6=1")
+                    .plexHeaders(accountToken)
+                    .build()
+                discoveryClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val code = response.code
+                        val error = "$host: HTTP $code"
+                        // Auth failures and explicit rate limits are not transport failures.
+                        if (code == 401 || code == 403 || code == 429 ||
+                            (code in 400..499 && code != 408)) {
+                            lastAuthError = "Plex server discovery failed ($error)"
+                            return emptyList()
+                        }
+                        errors += error
+                        return@use
+                    }
+                    val resources = JSONArray(response.body?.string().orEmpty())
+                    val servers = (0 until resources.length()).mapNotNull { i ->
+                        parseServer(resources.optJSONObject(i) ?: return@mapNotNull null)
+                    }
+                    if (servers.isEmpty()) lastAuthError = "This Plex account has no media servers"
+                    return servers
                 }
-                val body = response.body?.string() ?: return emptyList()
-                val resources = JSONArray(body)
-                val servers = (0 until resources.length()).mapNotNull { i ->
-                    parseServer(resources.optJSONObject(i) ?: return@mapNotNull null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: RateLimitedException) {
+                lastAuthError = "Plex is rate-limiting account requests; try again later"
+                return emptyList()
+            } catch (e: Exception) {
+                // Exception messages may include URLs or credentials. Report only a fixed
+                // category and the known host; never expose the raw message or response body.
+                val reason = when (e) {
+                    is SSLException -> "TLS certificate/handshake failed"
+                    is UnknownHostException -> "DNS lookup failed"
+                    is InterruptedIOException -> "connection timed out/interrupted"
+                    is IOException -> "HTTPS connection failed"
+                    is JSONException -> "invalid server-list response"
+                    else -> "unexpected discovery failure"
                 }
-                if (servers.isEmpty()) lastAuthError = "This Plex account has no media servers"
-                servers
+                errors += "$host: $reason"
             }
-        } catch (e: Exception) {
-            lastAuthError = "Couldn't reach plex.tv securely"
-            emptyList()
         }
+        lastAuthError = "Plex server discovery failed (${errors.joinToString("; ")})"
+        return emptyList()
     }
 
     /**
